@@ -39,16 +39,49 @@ const MAX_MESSAGE: usize = 256 * 1024;
 pub(super) const SOCKET: &str = "agent";
 pub(super) const KNOWN_HOSTS: &str = "known_hosts";
 
+/// Monotonic token distinguishing concurrent reservations for the same `agent_id`.
+static NEXT_RESERVATION: AtomicU64 = AtomicU64::new(1);
+
+/// Lifecycle entry stored for each reserved or running agent ID.
+enum Slot {
+    /// Reserved by an in-flight `Agents::start` call carrying this unique token.
+    Starting(u64),
+    /// Fully started agent listener.
+    Running(Running),
+}
+
+/// Drops an uncommitted `Slot::Starting` reservation if startup fails or unwinds.
+struct Reservation<'a> {
+    registry: &'a Registry,
+    agent_id: String,
+    token: u64,
+    committed: bool,
+}
+
+impl Drop for Reservation<'_> {
+    fn drop(&mut self) {
+        if self.committed {
+            return;
+        }
+        let mut entries = lock(&self.registry.0);
+        if matches!(entries.get(&self.agent_id), Some(Slot::Starting(token)) if *token == self.token)
+        {
+            entries.remove(&self.agent_id);
+        }
+    }
+}
+
 /// Running agent instances indexed by `agent_id`.
 #[derive(Clone, Default)]
-pub struct Registry(Arc<Mutex<HashMap<String, Running>>>);
+pub struct Registry(Arc<Mutex<HashMap<String, Slot>>>);
 
 impl Registry {
     /// Return the socket and `known_hosts` paths for `agent_id` while it is running.
     pub fn paths(&self, agent_id: &str) -> Option<AgentPaths> {
-        lock(&self.0)
-            .get(agent_id)
-            .map(|running| running.paths.clone())
+        match lock(&self.0).get(agent_id) {
+            Some(Slot::Running(running)) => Some(running.paths.clone()),
+            Some(Slot::Starting(_)) | None => None,
+        }
     }
 }
 
@@ -96,13 +129,25 @@ impl Agents {
                 "an agent has an id",
             ));
         }
-        if lock(&self.registry.0).contains_key(&config.agent_id) {
-            return Err(FilterError::new(
-                FilterErrorKind::Conflict,
-                "agent_id",
-                "an agent with this id already runs",
-            ));
-        }
+        let token = {
+            let mut entries = lock(&self.registry.0);
+            if entries.contains_key(&config.agent_id) {
+                return Err(FilterError::new(
+                    FilterErrorKind::Conflict,
+                    "agent_id",
+                    "an agent with this id already runs",
+                ));
+            }
+            let token = NEXT_RESERVATION.fetch_add(1, Ordering::Relaxed);
+            entries.insert(config.agent_id.clone(), Slot::Starting(token));
+            token
+        };
+        let mut reservation = Reservation {
+            registry: &self.registry,
+            agent_id: config.agent_id.clone(),
+            token,
+            committed: false,
+        };
         let upstream = match (config.upstream, &self.upstream) {
             (false, _) => None,
             (true, Some(own)) => Some(own.clone()),
@@ -125,16 +170,30 @@ impl Agents {
             FilterError::new(FilterErrorKind::ClientError, "ssh_agent_start", error)
         })?;
         let paths = running.paths.clone();
-        lock(&self.registry.0).insert(config.agent_id.clone(), running);
-        Ok(paths)
+        let mut entries = lock(&self.registry.0);
+        if let Some(slot) = entries.get_mut(&config.agent_id)
+            && matches!(slot, Slot::Starting(existing) if *existing == token)
+        {
+            *slot = Slot::Running(running);
+            reservation.committed = true;
+            Ok(paths)
+        } else {
+            drop(entries);
+            drop(running);
+            Err(FilterError::new(
+                FilterErrorKind::Conflict,
+                "agent_id",
+                "the agent startup reservation was cancelled",
+            ))
+        }
     }
 
     /// Stop `agent_id` and remove its staged directory, socket, and `known_hosts` file.
     ///
     /// Stopping an unknown or already-stopped agent succeeds as a no-op.
     pub fn stop(&self, agent_id: &str) -> Result<(), FilterError> {
-        let running = lock(&self.registry.0).remove(agent_id);
-        drop(running);
+        let removed = lock(&self.registry.0).remove(agent_id);
+        drop(removed);
         Ok(())
     }
 }
@@ -142,11 +201,11 @@ impl Agents {
 impl Drop for Agents {
     /// Stop every running agent and remove its staged directory.
     fn drop(&mut self) {
-        let running: Vec<Running> = lock(&self.registry.0)
+        let removed: Vec<Slot> = lock(&self.registry.0)
             .drain()
-            .map(|(_, running)| running)
+            .map(|(_, slot)| slot)
             .collect();
-        drop(running);
+        drop(removed);
     }
 }
 

@@ -752,7 +752,10 @@ fn a_long_base_uses_a_short_private_folder_and_removes_it_on_drop() {
 #[test]
 fn a_full_agent_refuses_connections_until_a_client_disconnects() {
     let fixture = fixture(Answer::Error);
-    let connections = lock(&fixture.agents.registry.0)[AGENT].connections.clone();
+    let connections = match &lock(&fixture.agents.registry.0)[AGENT] {
+        Slot::Running(running) => running.connections.clone(),
+        Slot::Starting(_) => panic!("expected running agent slot"),
+    };
     // Reserve all but one slot without spawning a thread for each.
     let _reserved: Vec<_> = (1..socket::MAX_AGENT_CONNECTIONS)
         .map(|n| connections.try_acquire_slot(u64::MAX - n as u64).unwrap())
@@ -811,6 +814,87 @@ fn dropping_the_handler_removes_every_agent() {
         matches!(read_message(&mut open), Ok(None) | Err(_)),
         "the open connection is closed"
     );
+}
+
+#[test]
+fn concurrent_starts_with_same_id_only_allow_one_winner() {
+    use std::sync::Barrier;
+    const THREADS: usize = 8;
+
+    let temp = Temp::new();
+    let agents = Arc::new(Agents::new(
+        Recorder::new(Answer::Decision(SignDecision::AllowUpstream)),
+        None,
+        temp.0.clone(),
+    ));
+    let config = Arc::new(start_config(false, known_hosts()));
+
+    for _round in 0..10 {
+        let barrier = Arc::new(Barrier::new(THREADS));
+        let handles: Vec<_> = (0..THREADS)
+            .map(|_| {
+                let agents = Arc::clone(&agents);
+                let config = Arc::clone(&config);
+                let barrier = Arc::clone(&barrier);
+                thread::spawn(move || {
+                    barrier.wait();
+                    agents.start(SESSION, &config)
+                })
+            })
+            .collect();
+
+        let mut winners = Vec::new();
+        let mut conflicts = 0;
+        for handle in handles {
+            match handle.join().expect("starter thread finishes") {
+                Ok(paths) => winners.push(paths),
+                Err(error) => {
+                    assert_eq!(
+                        error.kind,
+                        FilterErrorKind::Conflict,
+                        "unexpected error: {error}"
+                    );
+                    conflicts += 1;
+                }
+            }
+        }
+        assert_eq!(
+            winners.len(),
+            1,
+            "exactly one concurrent start must succeed"
+        );
+        assert_eq!(conflicts, THREADS - 1);
+
+        let winner = winners.pop().unwrap();
+        assert_eq!(agents.registry().paths(AGENT), Some(winner.clone()));
+        let mut stream = UnixStream::connect(&winner.socket).expect("winner socket stays live");
+        assert_eq!(ask(&mut stream, &good_bind()), [SUCCESS]);
+        assert_eq!(
+            listed(&ask(&mut stream, &identities_message())),
+            vec![(blob(&user()), COMMENT.to_string())]
+        );
+        drop(stream);
+        agents.stop(AGENT).expect("winner stops cleanly");
+        assert_eq!(agents.registry().paths(AGENT), None);
+    }
+}
+
+#[test]
+fn failed_start_releases_id_reservation() {
+    let temp = Temp::new();
+    let agents = Agents::new(
+        Recorder::new(Answer::Decision(SignDecision::AllowUpstream)),
+        None,
+        temp.0.clone(),
+    );
+    let err = agents
+        .start(SESSION, &start_config(true, known_hosts()))
+        .expect_err("missing upstream agent fails");
+    assert_eq!(err.kind, FilterErrorKind::PreconditionFailed);
+    let paths = agents
+        .start(SESSION, &start_config(false, known_hosts()))
+        .expect("reservation was released so retry succeeds");
+    assert_eq!(agents.registry().paths(AGENT), Some(paths));
 }
 
 #[test]
