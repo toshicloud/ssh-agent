@@ -1,0 +1,23 @@
+[package]
+name = "toshi-ssh-agent-filter"
+description = "Filtering SSH agent proxy and per-request signing authorizer"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+readme = "../../README.md"
+keywords = ["ssh", "ssh-agent", "security", "ed25519", "proxy"]
+categories = ["authentication", "cryptography", "network-programming"]
+
+[dependencies]
+base64 = "0.22"
+ed25519-dalek = "3.0.0"
+sha2 = { version = "0.11.1", default-features = false }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+getrandom = "0.4"
